@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/grow-codes-packages/apache-skywalking/compare/java-v0.2.0...java-v0.2.1) (2026-12-06)
+
+
+### Dependencies
+
+* **java:** Bump org.apache.maven:apache-maven from 3.10.1 to 3.10.2 in /java in the java group across 1 directory ([#27](https://github.com/grow-codes-packages/apache-skywalking/issues/27)) ([48b9be5](https://github.com/grow-codes-packages/apache-skywalking/commit/48b9be5079b29da12e32bd013f38bb6a3e8a3c0c))
+
 ## [0.2.0](https://github.com/grow-codes-packages/apache-skywalking/compare/java-v0.1.2...java-v0.2.0) (2026-11-20)
 
 
