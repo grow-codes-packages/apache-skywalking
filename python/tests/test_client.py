@@ -217,6 +217,10 @@ def test_close_flushes_owned_log_clients_and_handles() -> None:
     assert "/v3/logs" in oap.paths()
 
 
+_CLOSED_TRACING = r"^apache-skywalking\.init_tracing: client is closed"
+_CLOSED_LOGS = r"^apache-skywalking\.log_client: client is closed"
+
+
 def test_calls_after_close_are_cancelled() -> None:
     oap = Oap()
     c = oap.client()
@@ -227,6 +231,12 @@ def test_calls_after_close_are_cancelled() -> None:
         c.query.list_services()
     with pytest.raises(sdk.CancelledError):
         c.traces.list_services()
+    # SPEC 2.4: the tracing and log-client factories fail with CANCELLED and start nothing.
+    with pytest.raises(sdk.CancelledError, match=_CLOSED_TRACING):
+        c.init_tracing(service_name="svc", set_global=False)
+    with pytest.raises(sdk.CancelledError, match=_CLOSED_LOGS):
+        c.log_client(service_name="svc")
+    assert c._owned == []
     assert oap.paths() == []
 
 
@@ -238,6 +248,11 @@ async def test_async_calls_after_close_are_cancelled() -> None:
         await c.ping()
     with pytest.raises(sdk.CancelledError):
         await c.traces.list_services()
+    with pytest.raises(sdk.CancelledError, match=_CLOSED_TRACING):
+        c.init_tracing(service_name="svc", set_global=False)
+    with pytest.raises(sdk.CancelledError, match=_CLOSED_LOGS):
+        c.log_client(service_name="svc")
+    assert c._owned == []
     assert oap.paths() == []
 
 
@@ -249,6 +264,21 @@ def test_close_survives_failing_closer() -> None:
 
     c._own(boom)
     c.close()
+
+
+def test_own_after_close_stops_the_resource_and_raises() -> None:
+    # close() won the race against a factory: the new resource is stopped, never handed out.
+    c = Oap().client()
+    c.close()
+    stopped: list[str] = []
+
+    def boom() -> None:
+        stopped.append("boom")
+        raise RuntimeError("x")
+
+    with pytest.raises(sdk.CancelledError, match=_CLOSED_TRACING):
+        c._own(boom, "apache-skywalking.init_tracing")
+    assert stopped == ["boom"] and c._owned == []
 
 
 # --------------------------------------------------------------------------- async

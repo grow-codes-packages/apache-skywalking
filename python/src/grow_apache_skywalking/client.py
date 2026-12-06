@@ -302,7 +302,9 @@ class SkyWalkingClient:
         correlate: bool = True,
     ) -> BatchingLogClient:
         """A :class:`BatchingLogClient` sending native logs (``POST /v3/logs``) over this
-        client's connections. :meth:`close` flushes and closes it."""
+        client's connections. :meth:`close` flushes and closes it; :class:`CancelledError`
+        once the client is closed (nothing is started)."""
+        self._ensure_open("apache-skywalking.log_client")
         exporter = SkyWalkingLogExporter(
             self._transport, service_name=service_name or DEFAULT_LOG_SERVICE_NAME
         )
@@ -313,19 +315,32 @@ class SkyWalkingClient:
             redaction=redaction,
             correlate=correlate,
         )
-        self._own(client.close)
+        self._own(client.close, "apache-skywalking.log_client")
         return client
 
     def init_tracing(self, config: TracingConfig | None = None, **overrides: Any) -> TracingHandle:
         """:func:`init_tracing` with this client's config (OTLP endpoint, protocol, token).
-        :meth:`close` shuts the handle down."""
+        :meth:`close` shuts the handle down; :class:`CancelledError` once the client is closed
+        (SPEC 2.4: never ``CONFIG``, nothing is started)."""
+        self._ensure_open("apache-skywalking.init_tracing")
         handle = init_tracing(config, skywalking=self.config, **overrides)
-        self._own(handle.shutdown)
+        self._own(handle.shutdown, "apache-skywalking.init_tracing")
         return handle
 
-    def _own(self, closer: Callable[[], Any]) -> None:
+    def _ensure_open(self, operation: str) -> None:
+        if self._closed:
+            raise CancelledError(f"{operation}: client is closed")
+
+    def _own(self, closer: Callable[[], Any], operation: str = "apache-skywalking") -> None:
+        """Track ``closer`` for :meth:`close`. When ``close()`` won the race, ``closer`` runs now
+        and :class:`CancelledError` is raised, so the caller never gets a resource nobody stops."""
         with self._lock:
-            self._owned.append(closer)
+            if not self._closed:
+                self._owned.append(closer)
+                return
+        with contextlib.suppress(Exception):  # closing must not fail half way
+            closer()
+        raise CancelledError(f"{operation}: client is closed")
 
     def close(self) -> None:
         """Flush and close log clients and tracing handles created here, stop background
@@ -461,7 +476,9 @@ class AsyncSkyWalkingClient:
         correlate: bool = True,
     ) -> AsyncBatchingLogClient:
         """An :class:`AsyncBatchingLogClient` sending native logs over this client's
-        connections. :meth:`aclose` flushes and closes it."""
+        connections. :meth:`aclose` flushes and closes it; :class:`CancelledError` once the
+        client is closed (nothing is started)."""
+        self._ensure_open("apache-skywalking.log_client")
         exporter = AsyncSkyWalkingLogExporter(
             self._transport, service_name=service_name or DEFAULT_LOG_SERVICE_NAME
         )
@@ -476,10 +493,16 @@ class AsyncSkyWalkingClient:
         return client
 
     def init_tracing(self, config: TracingConfig | None = None, **overrides: Any) -> TracingHandle:
-        """:func:`init_tracing` with this client's config. :meth:`aclose` shuts it down."""
+        """:func:`init_tracing` with this client's config. :meth:`aclose` shuts it down;
+        :class:`CancelledError` once the client is closed (nothing is started)."""
+        self._ensure_open("apache-skywalking.init_tracing")
         handle = init_tracing(config, skywalking=self.config, **overrides)
         self._owned.append(handle.shutdown)
         return handle
+
+    def _ensure_open(self, operation: str) -> None:
+        if self._closed:
+            raise CancelledError(f"{operation}: client is closed")
 
     async def aclose(self) -> None:
         """Flush and close owned log clients and tracing handles, then release connections.
