@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/grow-codes-packages/apache-skywalking/compare/python-v0.2.0...python-v0.3.0) (2026-12-06)
+
+
+### Features
+
+* **python:** tracing and log-client factories on a closed client raise CANCELLED ([#30](https://github.com/grow-codes-packages/apache-skywalking/issues/30)) ([1113fe6](https://github.com/grow-codes-packages/apache-skywalking/commit/1113fe6051838d047c4db98eef18487e1b3afbb9))
+
 ## [0.2.0](https://github.com/grow-codes-packages/apache-skywalking/compare/python-v0.1.1...python-v0.2.0) (2026-11-20)
 
 

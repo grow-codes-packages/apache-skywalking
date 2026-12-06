@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/grow-codes-packages/apache-skywalking/compare/rust-v0.2.0...rust-v0.2.1) (2026-12-06)
+
+
+### Dependencies
+
+* **rust:** Bump the rust group across 1 directory with 2 updates ([#26](https://github.com/grow-codes-packages/apache-skywalking/issues/26)) ([9b43816](https://github.com/grow-codes-packages/apache-skywalking/commit/9b43816d560158baaf541a71a35523058d4450d7))
+
 ## [0.2.0](https://github.com/grow-codes-packages/apache-skywalking/compare/rust-v0.1.1...rust-v0.2.0) (2026-11-20)
 
 
