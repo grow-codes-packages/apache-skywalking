@@ -4,12 +4,14 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use grow_apache_skywalking as sdk;
 use sdk::core::{EnvReader, ErrorCode};
 use sdk::logging::{BatchOptions, LogClient, LogInput, Severity};
-use sdk::tracing::TraceQueryClient;
+use sdk::tracing::{PropagatorKind, Protocol, TraceQueryClient, TracingConfig};
 use sdk::{
     base_from_graphql_url, collector_to_url, create_log_client, parse_otlp_headers,
     zipkin_query_url, OtlpProtocol, SkyWalkingClient, SkyWalkingConfig as Config,
@@ -480,6 +482,8 @@ async fn standalone_log_client_owns_transport() {
 async fn client_init_tracing_shutdown_on_close() {
     let server = MockServer::start().await;
     let c = client(&server);
+    let err = c.init_tracing(TracingConfig::new(" ")).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Config);
     let handle = c
         .init_tracing(sdk::tracing_config("svc").with_set_global(false))
         .unwrap();
@@ -491,7 +495,187 @@ async fn client_init_tracing_shutdown_on_close() {
     registered |= c.is_closed();
     assert!(registered);
     let err = c
-        .init_tracing(sdk::tracing::TracingConfig::new(" "))
+        .init_tracing(sdk::tracing_config("svc").with_set_global(false))
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(!err.is_retryable());
+    assert!(err.message().contains("initTracing"), "{err}");
+    assert!(err.message().contains("client is closed"), "{err}");
+    // Closed check precedes config validation (blank service name, unsupported native protocol).
+    let err = c.init_tracing(TracingConfig::new(" ")).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(err.message().contains("initTracing"), "{err}");
+    let err = c
+        .init_tracing(
+            sdk::tracing_config("svc")
+                .with_protocol(Protocol::Native)
+                .with_set_global(false),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(err.message().contains("initTracing"), "{err}");
+    // Closed check precedes OTel global mutation.
+    let err = c
+        .init_tracing(
+            sdk::tracing_config("svc")
+                .with_propagators(vec![PropagatorKind::Other("sw8".into())])
+                .with_set_global(true),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    let has_sw8 = opentelemetry::global::get_text_map_propagator(|p| {
+        p.fields().any(|field| field == sdk::SW8_HEADER)
+    });
+    assert!(!has_sw8);
+}
+
+#[tokio::test]
+async fn client_closed_rejects_log_client_and_init_tracing() {
+    let server = MockServer::start().await;
+    let c = client(&server);
+
+    // Open client still validates BatchOptions with CONFIG.
+    let err = c
+        .log_client(
+            SkyWalkingLogClientOptions::service("svc")
+                .batch(BatchOptions::default().max_queue_size(0)),
+        )
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Config);
+
+    // Pause close() mid-flight to verify in-progress close rejects new resources immediately.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered_cb = Arc::clone(&entered);
+    let release_cb = Arc::clone(&release);
+    c.on_close(move || {
+        Box::pin(async move {
+            entered_cb.notify_one();
+            release_cb.notified().await;
+        })
+    });
+
+    let closing = c.clone();
+    let close_task = tokio::spawn(async move {
+        closing.close().await;
+    });
+    entered.notified().await;
+    assert!(c.is_closed());
+
+    let err = c
+        .log_client(SkyWalkingLogClientOptions::service("svc"))
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(!err.is_retryable());
+    assert!(err.message().contains("logClient"), "{err}");
+    assert!(err.message().contains("client is closed"), "{err}");
+
+    let err = c
+        .init_tracing(sdk::tracing_config("svc").with_set_global(false))
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(!err.is_retryable());
+    assert!(err.message().contains("initTracing"), "{err}");
+    assert!(err.message().contains("client is closed"), "{err}");
+
+    release.notify_one();
+    close_task.await.unwrap();
+
+    // After close() completes, valid and invalid configs both fail with CANCELLED.
+    let err = c
+        .log_client(SkyWalkingLogClientOptions::service("svc"))
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(!err.is_retryable());
+    assert!(err.message().contains("logClient"), "{err}");
+    assert!(err.message().contains("client is closed"), "{err}");
+
+    let err = c
+        .log_client(
+            SkyWalkingLogClientOptions::service("svc")
+                .batch(BatchOptions::default().max_queue_size(0)),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(err.message().contains("logClient"), "{err}");
+
+    // Even outside a tokio runtime, a closed client fails with CANCELLED rather than CONFIG.
+    let outside = c.clone();
+    std::thread::spawn(move || {
+        let log_err = outside
+            .log_client(SkyWalkingLogClientOptions::service("svc"))
+            .unwrap_err();
+        assert_eq!(log_err.code(), ErrorCode::Cancelled);
+        assert!(log_err.message().contains("logClient"), "{log_err}");
+
+        let trace_err = outside
+            .init_tracing(sdk::tracing_config("svc").with_set_global(false))
+            .unwrap_err();
+        assert_eq!(trace_err.code(), ErrorCode::Cancelled);
+        assert!(trace_err.message().contains("initTracing"), "{trace_err}");
+    })
+    .join()
+    .unwrap();
+
+    // Late on_close callbacks run immediately in the background when closed.
+    let ran = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(tokio::sync::Notify::new());
+    let ran_cb = Arc::clone(&ran);
+    let done_cb = Arc::clone(&done);
+    c.on_close(move || {
+        Box::pin(async move {
+            ran_cb.store(true, Ordering::SeqCst);
+            done_cb.notify_one();
+        })
+    });
+    done.notified().await;
+    assert!(ran.load(Ordering::SeqCst));
+
+    // Nothing was started or sent to the server.
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_close_race_tracks_or_cancels() {
+    let server = MockServer::start().await;
+    for _ in 0..8 {
+        let c = client(&server);
+        let c_log = c.clone();
+        let c_trace = c.clone();
+        let c_close = c.clone();
+        let log_task =
+            tokio::spawn(
+                async move { c_log.log_client(SkyWalkingLogClientOptions::service("svc")) },
+            );
+        let trace_task = tokio::spawn(async move {
+            c_trace.init_tracing(sdk::tracing_config("svc").with_set_global(false))
+        });
+        let close_task = tokio::spawn(async move {
+            c_close.close().await;
+        });
+        let log_res = log_task.await.unwrap();
+        let trace_res = trace_task.await.unwrap();
+        close_task.await.unwrap();
+        match log_res {
+            Ok(logs) => {
+                assert!(!logs.send_async("after-close".into()).await);
+                assert!(logs.stats().dropped >= 1);
+            }
+            Err(err) => {
+                assert_eq!(err.code(), ErrorCode::Cancelled);
+                assert!(!err.is_retryable());
+                assert!(err.message().contains("logClient"), "{err}");
+                assert!(err.message().contains("client is closed"), "{err}");
+            }
+        }
+        match trace_res {
+            Ok(handle) => assert!(handle.is_shutdown()),
+            Err(err) => {
+                assert_eq!(err.code(), ErrorCode::Cancelled);
+                assert!(!err.is_retryable());
+                assert!(err.message().contains("initTracing"), "{err}");
+                assert!(err.message().contains("client is closed"), "{err}");
+            }
+        }
+    }
 }

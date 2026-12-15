@@ -1,5 +1,7 @@
+import { propagation, trace } from "@opentelemetry/api";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  CancelledError,
   PACKAGE_KEY,
   Severity,
   SkyWalkingClient,
@@ -99,7 +101,91 @@ describe("SkyWalkingClient core", () => {
     await expect(client.ping()).rejects.toMatchObject({ code: "CANCELLED" });
     await expect(client.query.listServices()).rejects.toMatchObject({ code: "CANCELLED" });
     await expect(client.traces.listServices()).rejects.toMatchObject({ code: "CANCELLED" });
+
+    const captureThrow = (fn: () => unknown): unknown => {
+      try {
+        fn();
+        return undefined;
+      } catch (err) {
+        return err;
+      }
+    };
+
+    const providerBefore = (
+      trace.getTracerProvider() as { getDelegate?: () => unknown }
+    ).getDelegate?.();
+    const fieldsBefore = propagation.fields();
+
+    const logErr = captureThrow(() => client.logClient({ serviceName: "svc-a" }));
+    expect(logErr).toBeInstanceOf(CancelledError);
+    expect(logErr).toMatchObject({
+      code: "CANCELLED",
+      retryable: false,
+      message: "logClient: client is closed",
+    });
+
+    const badLogErr = captureThrow(() => client.logClient({ batch: { maxQueueSize: 0 } }));
+    expect(badLogErr).toBeInstanceOf(CancelledError);
+    expect(badLogErr).toMatchObject({
+      code: "CANCELLED",
+      retryable: false,
+      message: "logClient: client is closed",
+    });
+
+    const tracingErr = captureThrow(() => client.initTracing({ serviceName: "svc-a" }));
+    expect(tracingErr).toBeInstanceOf(CancelledError);
+    expect(tracingErr).toMatchObject({
+      code: "CANCELLED",
+      retryable: false,
+      message: "initTracing: client is closed",
+    });
+
+    const badTracingErr = captureThrow(() =>
+      client.initTracing({ serviceName: "", protocol: "native" }),
+    );
+    expect(badTracingErr).toBeInstanceOf(CancelledError);
+    expect(badTracingErr).toMatchObject({
+      code: "CANCELLED",
+      retryable: false,
+      message: "initTracing: client is closed",
+    });
+
+    const providerAfter = (
+      trace.getTracerProvider() as { getDelegate?: () => unknown }
+    ).getDelegate?.();
+    expect(providerAfter).toBe(providerBefore);
+    expect(propagation.fields()).toEqual(fieldsBefore);
+
+    await client.close();
     expect(s.requests).toHaveLength(0);
+  });
+
+  it("logClient and initTracing fail with CANCELLED while close() is in progress", async () => {
+    const s = await startOap((r) =>
+      r.url === "/v3/logs" ? { status: 200, delayMs: 50 } : undefined,
+    );
+    const client = clientFor(s);
+    const logs = client.logClient({
+      serviceName: "svc-a",
+      batch: { flushIntervalMs: 60_000 },
+    });
+    logs.send({ message: "inflight" });
+
+    const closing = client.close();
+    expect(client.transport.closed).toBe(false);
+    expect(() => client.logClient({ serviceName: "svc-b" })).toThrow(CancelledError);
+    expect(() => client.logClient({ serviceName: "svc-b" })).toThrow("logClient: client is closed");
+    expect(() =>
+      client.initTracing({ serviceName: "svc-b", protocol: "native", setGlobal: false }),
+    ).toThrow(CancelledError);
+    expect(() =>
+      client.initTracing({ serviceName: "svc-b", protocol: "native", setGlobal: false }),
+    ).toThrow("initTracing: client is closed");
+
+    await closing;
+    expect(client.transport.closed).toBe(true);
+    expect(logs.stats().sent).toBe(1);
+    expect(s.requests.filter((r) => r.url === "/v3/logs")).toHaveLength(1);
   });
 
   it("health rethrows cancellation", async () => {

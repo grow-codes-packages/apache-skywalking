@@ -298,8 +298,12 @@ func (l *Logs) WaitForLog(ctx context.Context, query string, opts WaitForLogOpti
 // each new matching record at or after Start (default now). Records are de-duplicated
 // across polls. Stop the handle or cancel ctx to end it.
 func (l *Logs) Tail(ctx context.Context, query string, onRecord func(LogRecord), opts TailOptions) (TailHandle, error) {
+	const op = "logs.tail"
+	if err := l.c.checkClosed(op); err != nil {
+		return nil, err
+	}
 	if onRecord == nil {
-		return nil, ValidationError("logs.tail", "onRecord is required")
+		return nil, ValidationError(op, "onRecord is required")
 	}
 	interval := opts.Interval
 	if interval <= 0 {
@@ -322,6 +326,9 @@ func (l *Logs) Tail(ctx context.Context, query string, onRecord func(LogRecord),
 			}
 		}
 	}()
+	if err := l.c.trackCloser(op, h.Stop); err != nil {
+		return nil, err
+	}
 	return h, nil
 }
 
@@ -428,6 +435,10 @@ func (c *Client) NewLogExporter(opts LogExporterOptions) *NativeLogExporter {
 // NewLogClient returns a batching LogClient over the native exporter. The service name
 // comes from opts.Resource["service.name"].
 func (c *Client) NewLogClient(opts LogClientOptions) (*BatchingLogClient, error) {
+	const op = "newLogClient"
+	if err := c.checkClosed(op); err != nil {
+		return nil, err
+	}
 	exp := LogExporterOptions{}
 	if s, ok := opts.Resource["service.name"].(string); ok {
 		exp.Service = s
@@ -435,7 +446,14 @@ func (c *Client) NewLogClient(opts LogClientOptions) (*BatchingLogClient, error)
 	if s, ok := opts.Resource["service.instance.id"].(string); ok {
 		exp.ServiceInstance = s
 	}
-	return NewBatchingLogClient(c.NewLogExporter(exp), opts)
+	lc, err := NewBatchingLogClient(c.NewLogExporter(exp), opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.trackShutdown(op, lc.Close); err != nil {
+		return nil, err
+	}
+	return lc, nil
 }
 
 // LogData converts one record to the /v3/logs JSON object.

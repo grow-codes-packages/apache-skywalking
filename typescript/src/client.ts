@@ -2,6 +2,7 @@
 // query clients, the native log client and tracing setup for Apache SkyWalking OAP.
 
 import {
+  CancelledError,
   type HealthStatus,
   HttpTransport,
   type TransportOptions,
@@ -189,11 +190,18 @@ export class SkyWalkingClient {
     return this.#query.graphql<T>(query, variables, options);
   }
 
+  #ensureOpen(operation: string): void {
+    if (this.#closed !== undefined) throw new CancelledError(`${operation}: client is closed`);
+    this.#transport.ensureOpen(operation);
+  }
+
   /**
    * A {@link BatchingLogClient} that sends native logs (`POST /v3/logs`) over this client's
-   * connections. {@link close} flushes and closes it.
+   * connections. {@link close} flushes and closes it; throws {@link CancelledError} once the
+   * client is closed (nothing is started).
    */
   logClient(options: SkyWalkingLogClientOptions = {}): BatchingLogClient {
+    this.#ensureOpen("logClient");
     const exporter = new SkyWalkingLogExporter(this.#transport, {
       ...(options.serviceName === undefined ? {} : { serviceName: options.serviceName }),
     });
@@ -204,12 +212,14 @@ export class SkyWalkingClient {
 
   /**
    * {@link initTracing} with this client's config (OTLP endpoint, protocol, token).
-   * {@link close} shuts the handle down.
+   * {@link close} shuts the handle down; throws {@link CancelledError} once the client is closed
+   * (nothing is started).
    */
   initTracing(
     config: Omit<SkyWalkingTracingConfig, "skywalking">,
     options: InitTracingOptions = {},
   ): TracingHandle {
+    this.#ensureOpen("initTracing");
     const handle = initTracing({ ...config, skywalking: this.config }, options);
     this.#owned.add(handle);
     return handle;
@@ -218,10 +228,11 @@ export class SkyWalkingClient {
   /** Flushes and closes log clients and tracing handles created here, then releases connections. Idempotent. */
   close(): Promise<void> {
     this.#closed ??= (async () => {
-      for (const owned of this.#owned) {
-        await (owned.close?.() ?? owned.shutdown?.())?.catch(() => undefined);
-      }
+      const owned = [...this.#owned];
       this.#owned.clear();
+      for (const item of owned) {
+        await (item.close?.() ?? item.shutdown?.())?.catch(() => undefined);
+      }
       await this.#transport.close();
     })();
     return this.#closed;

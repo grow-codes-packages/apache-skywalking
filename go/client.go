@@ -19,6 +19,9 @@ type Client struct {
 	transport *httpTransport
 	zipkin    *httpTransport
 	closeOnce sync.Once
+	closeMu   sync.Mutex
+	closed    bool
+	closers   []func()
 
 	tzMu sync.Mutex
 	tz   *time.Location // OAP time zone once known
@@ -27,6 +30,42 @@ type Client struct {
 	caps   *Capabilities
 
 	now func() time.Time
+}
+
+const closeShutdownTimeout = 5 * time.Second
+
+func closedError(op string) *Error {
+	return &Error{Code: ErrorCodeCancelled, Message: op + ": client is closed"}
+}
+
+func (c *Client) checkClosed(op string) error {
+	c.closeMu.Lock()
+	closed := c.closed
+	c.closeMu.Unlock()
+	if closed {
+		return closedError(op)
+	}
+	return nil
+}
+
+func (c *Client) trackCloser(op string, closeFn func()) error {
+	c.closeMu.Lock()
+	if c.closed {
+		c.closeMu.Unlock()
+		closeFn()
+		return closedError(op)
+	}
+	c.closers = append(c.closers, closeFn)
+	c.closeMu.Unlock()
+	return nil
+}
+
+func (c *Client) trackShutdown(op string, shutdown func(context.Context) error) error {
+	return c.trackCloser(op, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), closeShutdownTimeout)
+		defer cancel()
+		_ = shutdown(ctx)
+	})
 }
 
 // NewClient validates cfg and returns a client.
@@ -174,6 +213,9 @@ type Capabilities struct {
 // capabilities probes the optional query features once and caches the answer
 // (QueryClient.Capabilities).
 func (c *Client) capabilities(ctx context.Context) (Capabilities, error) {
+	if err := c.checkClosed("capabilities"); err != nil {
+		return Capabilities{}, err
+	}
 	c.capsMu.Lock()
 	defer c.capsMu.Unlock()
 	if c.caps != nil {
@@ -200,6 +242,15 @@ func (c *Client) capabilities(ctx context.Context) (Capabilities, error) {
 // Close releases resources. It is idempotent; later calls fail with CANCELLED.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
+		c.closeMu.Lock()
+		c.closed = true
+		closers := c.closers
+		c.closers = nil
+		c.closeMu.Unlock()
+
+		for _, fn := range closers {
+			fn()
+		}
 		c.transport.close()
 		c.zipkin.close()
 	})

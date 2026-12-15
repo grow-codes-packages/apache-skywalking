@@ -219,6 +219,7 @@ public final class SkyWalkingLogQueryClient implements LogQueryClient {
    */
   @Override
   public TailHandle tail(String query, Consumer<LogRecord> onRecord, TailOptions options) {
+    api.ensureOpen("logging.tail");
     TailOptions opts = options == null ? TailOptions.defaults() : options;
     ScheduledExecutorService timer =
         Executors.newSingleThreadScheduledExecutor(
@@ -230,10 +231,16 @@ public final class SkyWalkingLogQueryClient implements LogQueryClient {
     Tailer tailer = new Tailer(query, onRecord, opts.start().orElse(api.now()), opts);
     long interval = Math.max(1, opts.interval().toMillis());
     timer.scheduleWithFixedDelay(tailer::tick, interval, interval, TimeUnit.MILLISECONDS);
-    return () -> {
-      tailer.stopped = true;
-      timer.shutdownNow();
-    };
+    TailHandle[] ref = new TailHandle[1];
+    TailHandle handle =
+        () -> {
+          tailer.stopped = true;
+          timer.shutdownNow();
+          api.unregister(ref[0]);
+        };
+    ref[0] = handle;
+    api.register(handle, "logging.tail");
+    return handle;
   }
 
   /** One polling tail. */

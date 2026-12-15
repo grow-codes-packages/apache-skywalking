@@ -58,7 +58,7 @@ public final class SkyWalkingClient implements AutoCloseable {
   private SkyWalkingClient(SkyWalkingConfig config, Clock clock) {
     this.config = config;
     this.transport = new HttpTransport(config.toTransportConfig());
-    this.api = new SkyWalkingApi(transport, config, clock);
+    this.api = new SkyWalkingApi(this, transport, config, clock);
     this.query = new SkyWalkingQueryClient(api);
     this.traces = new SkyWalkingTraceQueryClient(api, query, config.traceBackend());
     this.logs =
@@ -176,10 +176,43 @@ public final class SkyWalkingClient implements AutoCloseable {
    * Registers a resource closed with the client.
    *
    * @param resource the resource
+   * @throws CancelledException when the client is already closed (closing {@code resource} first)
    */
   public void register(AutoCloseable resource) {
+    register(resource, "register");
+  }
+
+  void ensureOpen(String operation) {
+    if (closed.get()) {
+      throw new CancelledException(operation + ": client is closed");
+    }
+  }
+
+  void register(AutoCloseable resource, String operation) {
+    boolean added = false;
     synchronized (resources) {
-      resources.add(resource);
+      if (!closed.get()) {
+        resources.add(resource);
+        added = true;
+      }
+    }
+    if (!added) {
+      closeQuietly(resource);
+      throw new CancelledException(operation + ": client is closed");
+    }
+  }
+
+  void unregister(AutoCloseable resource) {
+    synchronized (resources) {
+      resources.remove(resource);
+    }
+  }
+
+  private static void closeQuietly(AutoCloseable resource) {
+    try {
+      resource.close();
+    } catch (Exception ignored) {
+      // best effort: close must not throw
     }
   }
 
@@ -340,10 +373,12 @@ public final class SkyWalkingClient implements AutoCloseable {
    *
    * @param options service name, instance, resource and batch settings
    * @return the log client
+   * @throws CancelledException when the client is closed
    */
   public BatchingLogClient logClient(SkyWalkingLogClientOptions options) {
+    ensureOpen("logClient");
     BatchingLogClient c = logClient(transport, options, false);
-    register(c);
+    register(c, "logClient");
     return c;
   }
 
@@ -352,8 +387,10 @@ public final class SkyWalkingClient implements AutoCloseable {
    *
    * @param serviceName {@code service.name} of the records
    * @return the log client
+   * @throws CancelledException when the client is closed
    */
   public BatchingLogClient logClient(String serviceName) {
+    ensureOpen("logClient");
     return logClient(SkyWalkingLogClientOptions.forService(serviceName));
   }
 
@@ -364,10 +401,12 @@ public final class SkyWalkingClient implements AutoCloseable {
    *
    * @param tracing tracing config
    * @return the handle
+   * @throws CancelledException when the client is closed
    */
   public TracingHandle initTracing(TracingConfig tracing) {
+    ensureOpen("initTracing");
     TracingHandle h = SkyWalkingTracing.initTracing(tracing, config);
-    register(h);
+    register(h, "initTracing");
     return h;
   }
 
@@ -386,20 +425,16 @@ public final class SkyWalkingClient implements AutoCloseable {
    */
   @Override
   public void close() {
-    if (!closed.compareAndSet(false, true)) {
-      return;
-    }
     List<AutoCloseable> copy;
     synchronized (resources) {
+      if (!closed.compareAndSet(false, true)) {
+        return;
+      }
       copy = new ArrayList<>(resources);
       resources.clear();
     }
     for (AutoCloseable r : copy) {
-      try {
-        r.close();
-      } catch (Exception ignored) {
-        // best effort: close must not throw
-      }
+      closeQuietly(r);
     }
     transport.close();
   }
