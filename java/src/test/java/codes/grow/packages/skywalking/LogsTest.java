@@ -3,6 +3,8 @@ package codes.grow.packages.skywalking;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import codes.grow.packages.skywalking.core.CancelledException;
+import codes.grow.packages.skywalking.core.ErrorCode;
 import codes.grow.packages.skywalking.core.HttpTransport;
 import codes.grow.packages.skywalking.core.MockServer;
 import codes.grow.packages.skywalking.core.RetryPolicy;
@@ -414,5 +416,33 @@ class LogsTest {
     h.close();
     TailHandle d = client.logs().tail("x", r -> {}, null);
     d.stop();
+  }
+
+  @Test
+  void tailRejectsClosedClientAndStopsOnClose() throws Exception {
+    server.fallback(ex -> MockServer.send(ex, 200, page()));
+    TailHandle active =
+        client
+            .logs()
+            .tail("x", r -> {}, new TailOptions(Optional.of(NOW), Duration.ofMillis(20), e -> {}));
+    assertThat(active).isNotNull();
+    client.close();
+    long tailThreadsAfterClose =
+        Thread.getAllStackTraces().keySet().stream()
+            .filter(t -> "grow-skywalking-log-tail".equals(t.getName()) && t.isAlive())
+            .count();
+    assertThatThrownBy(() -> client.logs().tail("x", r -> {}, null))
+        .isInstanceOfSatisfying(
+            CancelledException.class,
+            e -> {
+              assertThat(e.code()).isEqualTo(ErrorCode.CANCELLED);
+              assertThat(e.retryable()).isFalse();
+              assertThat(e.getMessage()).isEqualTo("logging.tail: client is closed");
+            });
+    long tailThreadsAfterRejected =
+        Thread.getAllStackTraces().keySet().stream()
+            .filter(t -> "grow-skywalking-log-tail".equals(t.getName()) && t.isAlive())
+            .count();
+    assertThat(tailThreadsAfterRejected).isLessThanOrEqualTo(tailThreadsAfterClose);
   }
 }

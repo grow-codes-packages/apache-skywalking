@@ -40,11 +40,22 @@ func InitTracing(ctx context.Context, cfg TracingConfig) (*TracingHandle, error)
 // InitTracing starts tracing with the client's OTLP settings (OTLPEndpoint,
 // OTLPProtocol, OTLPHeaders, Authentication, TLS) for the fields cfg leaves unset.
 func (c *Client) InitTracing(ctx context.Context, cfg TracingConfig) (*TracingHandle, error) {
+	const op = "initTracing"
+	if err := c.checkClosed(op); err != nil {
+		return nil, err
+	}
 	resolved, err := tracingFromConfig(cfg, c.cfg, nil)
 	if err != nil {
 		return nil, err
 	}
-	return InitTracingWith(ctx, resolved, NewExporter)
+	h, err := InitTracingWith(ctx, resolved, NewExporter)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.trackShutdown(op, h.Shutdown); err != nil {
+		return nil, err
+	}
+	return h, nil
 }
 
 // NewExporter is the SkyWalking ExporterFactory: protocol grpc unless set, endpoint

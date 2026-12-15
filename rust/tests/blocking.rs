@@ -10,7 +10,10 @@ use grow_apache_skywalking as sdk;
 use sdk::blocking::SkyWalkingClient as Client;
 use sdk::core::ErrorCode;
 use sdk::logging::{BatchOptions, LogClient, SearchOptions, WaitOptions};
-use sdk::tracing::{DependencyOptions, TraceSearchQuery, WaitForTraceOptions};
+use sdk::tracing::{
+    DependencyOptions, PropagatorKind, Protocol, TraceSearchQuery, TracingConfig,
+    WaitForTraceOptions,
+};
 use sdk::{
     QueryLogsOptions, QueryTracesOptions, SkyWalkingConfig as Config, SkyWalkingLogClientOptions,
     TopologyOptions, TraceBackend,
@@ -166,7 +169,62 @@ fn blocking_client() {
     c.close();
     c.close();
     assert!(handle.is_shutdown());
+    assert!(c.async_client().is_closed());
     assert_eq!(c.ping().unwrap_err().code(), ErrorCode::Cancelled);
+
+    // Closed blocking client rejects log_client and init_tracing with CANCELLED before validation.
+    let err = c
+        .log_client(SkyWalkingLogClientOptions::service("svc"))
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(!err.is_retryable());
+    assert!(err.message().contains("logClient"), "{err}");
+    assert!(err.message().contains("client is closed"), "{err}");
+
+    let err = c
+        .log_client(
+            SkyWalkingLogClientOptions::service("svc")
+                .batch(BatchOptions::default().max_queue_size(0)),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(err.message().contains("logClient"), "{err}");
+
+    let err = c
+        .init_tracing(sdk::tracing_config("svc").with_set_global(false))
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(!err.is_retryable());
+    assert!(err.message().contains("initTracing"), "{err}");
+    assert!(err.message().contains("client is closed"), "{err}");
+
+    let err = c.init_tracing(TracingConfig::new(" ")).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(err.message().contains("initTracing"), "{err}");
+
+    let err = c
+        .init_tracing(
+            sdk::tracing_config("svc")
+                .with_protocol(Protocol::Native)
+                .with_set_global(false),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert!(err.message().contains("initTracing"), "{err}");
+
+    let err = c
+        .init_tracing(
+            sdk::tracing_config("svc")
+                .with_propagators(vec![PropagatorKind::Other("sw8".into())])
+                .with_set_global(true),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    let has_sw8 = opentelemetry::global::get_text_map_propagator(|p| {
+        p.fields().any(|field| field == sdk::SW8_HEADER)
+    });
+    assert!(!has_sw8);
+
     let _ = Client::from_env();
     let bad = Config::builder()
         .ca_cert_path("/nonexistent")

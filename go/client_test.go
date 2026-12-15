@@ -3,10 +3,18 @@ package skywalking
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 )
 
 func TestHealth(t *testing.T) {
@@ -273,3 +281,304 @@ func TestZipkinTextErrors(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type recordingShutdownProcessor struct {
+	shutdownCalled atomic.Bool
+}
+
+func (p *recordingShutdownProcessor) OnStart(context.Context, sdktrace.ReadWriteSpan) {}
+func (p *recordingShutdownProcessor) OnEnd(sdktrace.ReadOnlySpan)                     {}
+func (p *recordingShutdownProcessor) ForceFlush(context.Context) error                { return nil }
+func (p *recordingShutdownProcessor) Shutdown(context.Context) error {
+	p.shutdownCalled.Store(true)
+	return nil
+}
+
+type sentinelPropagator struct{}
+
+func (*sentinelPropagator) Inject(context.Context, propagation.TextMapCarrier) {}
+func (*sentinelPropagator) Extract(ctx context.Context, _ propagation.TextMapCarrier) context.Context {
+	return ctx
+}
+func (*sentinelPropagator) Fields() []string { return nil }
+
+func mustClosedCancelled(t *testing.T, err error, op string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: expected CANCELLED error, got nil", op)
+	}
+	if !errors.Is(err, ErrCancelled) {
+		t.Fatalf("%s: want ErrCancelled, got %v", op, err)
+	}
+	if errors.Is(err, ErrConfig) {
+		t.Fatalf("%s: must not be ErrConfig, got %v", op, err)
+	}
+	if asError(t, err).Retryable {
+		t.Fatalf("%s: CANCELLED error must not be retryable: %v", op, err)
+	}
+	if !strings.Contains(err.Error(), op) || !strings.Contains(err.Error(), "client is closed") {
+		t.Fatalf("%s: message %q must name operation and state client is closed", op, err.Error())
+	}
+}
+
+func TestClosedClientRejectsFactories(t *testing.T) {
+	t.Run("NewLogClient", func(t *testing.T) {
+		m := newMockOAP(t)
+		c := m.client()
+		// Open client validates batch options with CONFIG error.
+		if _, err := c.NewLogClient(LogClientOptions{Batch: BatchOptions{MaxQueueSize: -1}}); !errors.Is(err, ErrConfig) {
+			t.Fatalf("want ErrConfig on open client, got %v", err)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Closed client fails with CANCELLED even with valid options.
+		lc, err := c.NewLogClient(LogClientOptions{Resource: map[string]AttrValue{"service.name": "svc"}})
+		if lc != nil {
+			t.Fatalf("expected nil log client, got %v", lc)
+		}
+		mustClosedCancelled(t, err, "newLogClient")
+
+		// Closed check precedes config validation (must be CANCELLED, never CONFIG).
+		lc, err = c.NewLogClient(LogClientOptions{Batch: BatchOptions{MaxQueueSize: -1}})
+		if lc != nil {
+			t.Fatalf("expected nil log client, got %v", lc)
+		}
+		mustClosedCancelled(t, err, "newLogClient")
+	})
+
+	t.Run("InitTracing", func(t *testing.T) {
+		prevTP := otel.GetTracerProvider()
+		prevProp := otel.GetTextMapPropagator()
+		t.Cleanup(func() {
+			otel.SetTracerProvider(prevTP)
+			otel.SetTextMapPropagator(prevProp)
+		})
+		sentinelTP := noop.NewTracerProvider()
+		sentinelProp := &sentinelPropagator{}
+		otel.SetTracerProvider(sentinelTP)
+		otel.SetTextMapPropagator(sentinelProp)
+
+		m := newMockOAP(t)
+		c := m.client()
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Valid config with DisableSetGlobal=false must fail with CANCELLED and not touch OTel globals.
+		h, err := c.InitTracing(t.Context(), TracingConfig{ServiceName: "svc-closed"})
+		if h != nil {
+			t.Fatalf("expected nil tracing handle, got %v", h)
+		}
+		mustClosedCancelled(t, err, "initTracing")
+		if otel.GetTracerProvider() != sentinelTP {
+			t.Fatal("global tracer provider was mutated on closed client")
+		}
+		if otel.GetTextMapPropagator() != sentinelProp {
+			t.Fatal("global propagator was mutated on closed client")
+		}
+
+		// Invalid config (ProtocolNative, missing ServiceName, bad env) must still fail with CANCELLED, never CONFIG.
+		t.Setenv("OTEL_TRACES_SAMPLER_ARG", "not-a-number")
+		h, err = c.InitTracing(t.Context(), TracingConfig{Protocol: ProtocolNative})
+		if h != nil {
+			t.Fatalf("expected nil tracing handle, got %v", h)
+		}
+		mustClosedCancelled(t, err, "initTracing")
+		if otel.GetTracerProvider() != sentinelTP {
+			t.Fatal("global tracer provider was mutated on closed client")
+		}
+	})
+
+	t.Run("Logs.Tail", func(t *testing.T) {
+		m := newMockOAP(t)
+		c := m.client()
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		h, err := c.Logs().Tail(t.Context(), "", func(LogRecord) {}, TailOptions{})
+		if h != nil {
+			t.Fatalf("expected nil tail handle, got %v", h)
+		}
+		mustClosedCancelled(t, err, "logs.tail")
+
+		// Closed check precedes validation (nil onRecord).
+		h, err = c.Logs().Tail(t.Context(), "", nil, TailOptions{})
+		if h != nil {
+			t.Fatalf("expected nil tail handle, got %v", h)
+		}
+		mustClosedCancelled(t, err, "logs.tail")
+	})
+
+	t.Run("cached Capabilities", func(t *testing.T) {
+		m := newMockOAP(t).on("hasQueryTracesV2Support", "capabilities.ok")
+		c := m.client()
+		if _, err := c.Query().Capabilities(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_, err := c.Query().Capabilities(t.Context())
+		mustClosedCancelled(t, err, "capabilities")
+	})
+}
+
+func TestCloseShutsDownOwnedHandles(t *testing.T) {
+	f := newFakeOTLP(t)
+	m := newMockOAP(t).on("queryLogs", logPages(nil))
+	c := m.client(func(cfg *Config) { cfg.OTLPEndpoint = f.addr })
+
+	var dropMu sync.Mutex
+	var dropReasons []DropReason
+	lc, err := c.NewLogClient(LogClientOptions{
+		Resource: map[string]AttrValue{"service.name": "svc-owned"},
+		Batch: BatchOptions{
+			OnDrop: func(_ []LogRecord, reason DropReason) {
+				dropMu.Lock()
+				dropReasons = append(dropReasons, reason)
+				dropMu.Unlock()
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sp := &recordingShutdownProcessor{}
+	th, err := c.InitTracing(t.Context(), TracingConfig{
+		ServiceName:      "svc-owned",
+		DisableSetGlobal: true,
+		SpanProcessors:   []sdktrace.SpanProcessor{sp},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tail, err := c.Logs().Tail(t.Context(), "", func(LogRecord) {}, TailOptions{Interval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// BatchingLogClient was shut down: Send drops immediately with DropReasonShutdown.
+	lc.Send(t.Context(), LogInput{Message: "after-close"})
+	dropMu.Lock()
+	gotDrop := len(dropReasons) > 0 && dropReasons[len(dropReasons)-1] == DropReasonShutdown
+	dropMu.Unlock()
+	if !gotDrop || lc.Stats().Dropped < 1 {
+		t.Fatalf("expected owned log client to be shut down by Client.Close(), stats=%+v", lc.Stats())
+	}
+
+	// TracingHandle was shut down: span processor received Shutdown and new spans are non-recording.
+	if !sp.shutdownCalled.Load() {
+		t.Fatal("expected owned tracing handle to be shut down by Client.Close()")
+	}
+	_, span := th.Tracer("test").Start(t.Context(), "after-close")
+	if span.IsRecording() {
+		span.End()
+		t.Fatal("expected non-recording span after Client.Close() shut down tracing handle")
+	}
+	span.End()
+
+	// TailHandle was stopped and its poller exited.
+	select {
+	case <-tail.(*tailHandle).done:
+	default:
+		t.Fatal("expected owned tail handle to be stopped by Client.Close()")
+	}
+}
+
+func TestTrackCloserAfterCloseAndRace(t *testing.T) {
+	t.Run("trackCloser closes resource immediately when closed", func(t *testing.T) {
+		m := newMockOAP(t)
+		c := m.client()
+		_ = c.Close()
+
+		var closed atomic.Bool
+		err := c.trackCloser("newLogClient", func() { closed.Store(true) })
+		mustClosedCancelled(t, err, "newLogClient")
+		if !closed.Load() {
+			t.Fatal("closer must be invoked immediately when client is already closed")
+		}
+
+		var shutdownCalled atomic.Bool
+		var hasDeadline atomic.Bool
+		err = c.trackShutdown("initTracing", func(ctx context.Context) error {
+			shutdownCalled.Store(true)
+			_, ok := ctx.Deadline()
+			hasDeadline.Store(ok)
+			return nil
+		})
+		mustClosedCancelled(t, err, "initTracing")
+		if !shutdownCalled.Load() || !hasDeadline.Load() {
+			t.Fatalf("shutdownCalled=%v hasDeadline=%v", shutdownCalled.Load(), hasDeadline.Load())
+		}
+	})
+
+	t.Run("concurrent Close and factory calls", func(t *testing.T) {
+		f := newFakeOTLP(t)
+		m := newMockOAP(t).on("queryLogs", logPages(nil))
+		ctx := t.Context()
+		for range 10 {
+			c := m.client(func(cfg *Config) { cfg.OTLPEndpoint = f.addr })
+			var (
+				wg                        sync.WaitGroup
+				logErr, traceErr, tailErr error
+				lc                        *BatchingLogClient
+				th                        *TracingHandle
+				tail                      TailHandle
+			)
+			start := make(chan struct{})
+			wg.Add(4)
+			go func() {
+				defer wg.Done()
+				<-start
+				lc, logErr = c.NewLogClient(LogClientOptions{})
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				th, traceErr = c.InitTracing(ctx, TracingConfig{ServiceName: "race-svc", DisableSetGlobal: true})
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				tail, tailErr = c.Logs().Tail(ctx, "", func(LogRecord) {}, TailOptions{Interval: time.Hour})
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = c.Close()
+			}()
+			close(start)
+			wg.Wait()
+			_ = c.Close()
+
+			if logErr != nil {
+				if lc != nil {
+					t.Fatalf("newLogClient returned non-nil handle with error: %v", logErr)
+				}
+				mustClosedCancelled(t, logErr, "newLogClient")
+			}
+			if traceErr != nil {
+				if th != nil {
+					t.Fatalf("initTracing returned non-nil handle with error: %v", traceErr)
+				}
+				mustClosedCancelled(t, traceErr, "initTracing")
+			}
+			if tailErr != nil {
+				if tail != nil {
+					t.Fatalf("logs.tail returned non-nil handle with error: %v", tailErr)
+				}
+				mustClosedCancelled(t, tailErr, "logs.tail")
+			}
+		}
+	})
+}

@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import codes.grow.packages.skywalking.core.AuthenticationException;
 import codes.grow.packages.skywalking.core.CancelledException;
+import codes.grow.packages.skywalking.core.ErrorCode;
 import codes.grow.packages.skywalking.core.HealthStatus;
 import codes.grow.packages.skywalking.core.Hooks;
 import codes.grow.packages.skywalking.core.Logger;
@@ -17,10 +18,13 @@ import codes.grow.packages.skywalking.core.ValidationException;
 import codes.grow.packages.skywalking.logging.BatchOptions;
 import codes.grow.packages.skywalking.logging.BatchingLogClient;
 import codes.grow.packages.skywalking.logging.LogInput;
+import codes.grow.packages.skywalking.tracing.Tracing;
 import codes.grow.packages.skywalking.tracing.TracingConfig;
 import codes.grow.packages.skywalking.tracing.TracingHandle;
+import io.opentelemetry.api.GlobalOpenTelemetry;
 import java.net.ServerSocket;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
@@ -336,5 +340,120 @@ class SkyWalkingClientTest {
     assertThat(h.config().protocol()).isEqualTo(TracingConfig.Protocol.GRPC);
     c.close();
     assertThat(h.isShutdown()).isTrue();
+  }
+
+  private static long countThreadsNamed(String name) {
+    return Thread.getAllStackTraces().keySet().stream()
+        .filter(t -> name.equals(t.getName()) && t.isAlive())
+        .count();
+  }
+
+  @Test
+  void closedClientRejectsLogClientInitTracingAndRegister() {
+    SkyWalkingClient c = client();
+    c.close();
+
+    long batchThreadsBefore = countThreadsNamed("grow-skywalking-log-batch");
+    assertThatThrownBy(() -> c.logClient(SkyWalkingLogClientOptions.forService("svc")))
+        .isInstanceOfSatisfying(
+            CancelledException.class,
+            e -> {
+              assertThat(e.code()).isEqualTo(ErrorCode.CANCELLED);
+              assertThat(e.retryable()).isFalse();
+              assertThat(e.getMessage()).isEqualTo("logClient: client is closed");
+            });
+    assertThatThrownBy(() -> c.logClient((SkyWalkingLogClientOptions) null))
+        .isInstanceOfSatisfying(
+            CancelledException.class,
+            e -> {
+              assertThat(e.code()).isEqualTo(ErrorCode.CANCELLED);
+              assertThat(e.retryable()).isFalse();
+              assertThat(e.getMessage()).isEqualTo("logClient: client is closed");
+            });
+    assertThatThrownBy(() -> c.logClient("svc"))
+        .isInstanceOfSatisfying(
+            CancelledException.class,
+            e -> {
+              assertThat(e.code()).isEqualTo(ErrorCode.CANCELLED);
+              assertThat(e.retryable()).isFalse();
+              assertThat(e.getMessage()).isEqualTo("logClient: client is closed");
+            });
+    assertThat(countThreadsNamed("grow-skywalking-log-batch")).isEqualTo(batchThreadsBefore);
+
+    GlobalOpenTelemetry.resetForTest();
+    try {
+      var beforeOtel = Tracing.openTelemetry();
+      assertThatThrownBy(() -> c.initTracing(TracingConfig.builder("svc").setGlobal(true).build()))
+          .isInstanceOfSatisfying(
+              CancelledException.class,
+              e -> {
+                assertThat(e.code()).isEqualTo(ErrorCode.CANCELLED);
+                assertThat(e.retryable()).isFalse();
+                assertThat(e.getMessage()).isEqualTo("initTracing: client is closed");
+              });
+      assertThat(GlobalOpenTelemetry.isSet()).isFalse();
+      assertThat(Tracing.openTelemetry()).isSameAs(beforeOtel);
+
+      // Closed state takes precedence over CONFIG errors (native protocol, unknown propagator)
+      assertThatThrownBy(
+              () ->
+                  c.initTracing(
+                      TracingConfig.builder("svc")
+                          .protocol(TracingConfig.Protocol.NATIVE)
+                          .setGlobal(false)
+                          .build()))
+          .isInstanceOfSatisfying(
+              CancelledException.class,
+              e -> {
+                assertThat(e.code()).isEqualTo(ErrorCode.CANCELLED);
+                assertThat(e.retryable()).isFalse();
+                assertThat(e.getMessage()).isEqualTo("initTracing: client is closed");
+              });
+      assertThatThrownBy(
+              () ->
+                  c.initTracing(
+                      TracingConfig.builder("svc")
+                          .propagators(List.of("unknown-propagator"))
+                          .setGlobal(false)
+                          .build()))
+          .isInstanceOf(CancelledException.class)
+          .hasMessage("initTracing: client is closed");
+      assertThatThrownBy(() -> c.initTracing(null))
+          .isInstanceOf(CancelledException.class)
+          .hasMessage("initTracing: client is closed");
+    } finally {
+      GlobalOpenTelemetry.resetForTest();
+    }
+
+    // Registering on a closed client (or racing with close) closes the resource immediately
+    AtomicInteger resourceClosed = new AtomicInteger();
+    assertThatThrownBy(() -> c.register(resourceClosed::incrementAndGet))
+        .isInstanceOfSatisfying(
+            CancelledException.class,
+            e -> {
+              assertThat(e.code()).isEqualTo(ErrorCode.CANCELLED);
+              assertThat(e.retryable()).isFalse();
+              assertThat(e.getMessage()).isEqualTo("register: client is closed");
+            });
+    assertThat(resourceClosed).hasValue(1);
+
+    AtomicInteger racedClosed = new AtomicInteger();
+    assertThatThrownBy(() -> c.register(racedClosed::incrementAndGet, "initTracing"))
+        .isInstanceOf(CancelledException.class)
+        .hasMessage("initTracing: client is closed");
+    assertThat(racedClosed).hasValue(1);
+
+    assertThatThrownBy(
+            () ->
+                c.register(
+                    () -> {
+                      throw new IllegalStateException("close failure ignored");
+                    }))
+        .isInstanceOf(CancelledException.class)
+        .hasMessage("register: client is closed");
+
+    c.close();
+    assertThat(resourceClosed).hasValue(1);
+    assertThat(racedClosed).hasValue(1);
   }
 }

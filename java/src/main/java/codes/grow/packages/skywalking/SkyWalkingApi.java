@@ -20,6 +20,7 @@ import java.util.regex.Pattern;
 final class SkyWalkingApi {
   private static final Pattern MUTATION = Pattern.compile("(?is)^\\s*mutation\\b.*");
 
+  private final SkyWalkingClient owner;
   final HttpTransport transport;
   final SkyWalkingConfig config;
   final Clock clock;
@@ -27,10 +28,24 @@ final class SkyWalkingApi {
   private CompletableFuture<Integer> offset;
   private CompletableFuture<SkyWalkingCapabilities> capabilities;
 
-  SkyWalkingApi(HttpTransport transport, SkyWalkingConfig config, Clock clock) {
+  SkyWalkingApi(
+      SkyWalkingClient owner, HttpTransport transport, SkyWalkingConfig config, Clock clock) {
+    this.owner = owner;
     this.transport = transport;
     this.config = config;
     this.clock = clock;
+  }
+
+  void ensureOpen(String operation) {
+    owner.ensureOpen(operation);
+  }
+
+  void register(AutoCloseable resource, String operation) {
+    owner.register(resource, operation);
+  }
+
+  void unregister(AutoCloseable resource) {
+    owner.unregister(resource);
   }
 
   Instant now() {

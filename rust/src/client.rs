@@ -2,10 +2,11 @@
 //! `SkyWalkingClient`: health/ping/version, the GraphQL query API, the trace and log query
 //! clients, the native log client and tracing setup for Apache SkyWalking OAP.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
+use opentelemetry::propagation::TextMapCompositePropagator;
 use serde_json::Value;
 
 use crate::api::{Api, GraphQLResponse};
@@ -110,6 +111,7 @@ struct Inner {
     traces: SkyWalkingTraceQueryClient,
     logs: SkyWalkingLogQueryClient,
     on_close: CloseGroup,
+    closing: Mutex<bool>,
 }
 
 impl SkyWalkingClient {
@@ -126,6 +128,7 @@ impl SkyWalkingClient {
                 query,
                 api,
                 on_close: CloseGroup::new(),
+                closing: Mutex::new(false),
             }),
         })
     }
@@ -150,7 +153,53 @@ impl SkyWalkingClient {
     where
         F: FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
     {
+        let closing = self.inner.closing.lock().unwrap_or_else(|e| e.into_inner());
+        if *closing || self.inner.on_close.is_closed() || self.inner.api.transport.is_closed() {
+            drop(closing);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(f());
+            }
+            return;
+        }
         self.inner.on_close.register(f);
+    }
+
+    fn ensure_open(&self, operation: &str) -> Result<()> {
+        if self.is_closed() {
+            return Err(Error::cancelled(format!("{operation}: client is closed")));
+        }
+        Ok(())
+    }
+
+    fn register_close<T, F>(&self, operation: &str, resource: T, shutdown: F) -> Result<T>
+    where
+        F: FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
+    {
+        self.register_close_with(operation, resource, |_| {}, shutdown)
+    }
+
+    fn register_close_with<T, O, F>(
+        &self,
+        operation: &str,
+        resource: T,
+        on_open: O,
+        shutdown: F,
+    ) -> Result<T>
+    where
+        O: FnOnce(&T),
+        F: FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
+    {
+        let closing = self.inner.closing.lock().unwrap_or_else(|e| e.into_inner());
+        if *closing || self.inner.on_close.is_closed() || self.inner.api.transport.is_closed() {
+            drop(closing);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(shutdown());
+            }
+            return Err(Error::cancelled(format!("{operation}: client is closed")));
+        }
+        self.inner.on_close.register(shutdown);
+        on_open(&resource);
+        Ok(resource)
     }
 
     /// The GraphQL query API: services, endpoints, instances, native traces, logs, topology.
@@ -255,6 +304,7 @@ impl SkyWalkingClient {
     /// connections; [`close`](Self::close) flushes and closes it. Must be called inside a tokio
     /// runtime.
     pub fn log_client(&self, options: SkyWalkingLogClientOptions) -> Result<BatchingLogClient> {
+        self.ensure_open("logClient")?;
         let exporter = SkyWalkingLogExporter::new(
             Arc::clone(&self.inner.api),
             options.service_name.clone(),
@@ -262,36 +312,169 @@ impl SkyWalkingClient {
         );
         let client = options.build(exporter)?;
         let owned = client.clone();
-        self.on_close(move || {
+        self.register_close("logClient", client, move || {
             Box::pin(async move {
                 let _ = owned.close().await;
             })
-        });
-        Ok(client)
+        })
     }
 
     /// [`init_tracing_with_config`] with this client's config (OTLP endpoint, protocol, token);
     /// [`close`](Self::close) shuts the handle down. Must be called inside a tokio runtime.
-    pub fn init_tracing(&self, config: TracingConfig) -> Result<TracingHandle> {
+    pub fn init_tracing(&self, mut config: TracingConfig) -> Result<TracingHandle> {
+        self.ensure_open("initTracing")?;
+        let set_global = config.set_global;
+        config.set_global = false;
         let handle = init_tracing_with_config(config, self.config())?;
         let owned = handle.clone();
-        self.on_close(move || {
-            Box::pin(async move {
-                let _ = owned.shutdown().await;
-            })
-        });
-        Ok(handle)
+        self.register_close_with(
+            "initTracing",
+            handle,
+            |h| {
+                if set_global {
+                    opentelemetry::global::set_tracer_provider(h.tracer_provider());
+                    opentelemetry::global::set_text_map_propagator(SharedPropagator(
+                        h.propagator(),
+                    ));
+                }
+            },
+            move || {
+                Box::pin(async move {
+                    let _ = owned.shutdown().await;
+                })
+            },
+        )
     }
 
     /// Flushes and closes log clients and tracing handles created here, then releases the
     /// connections. Idempotent.
     pub async fn close(&self) {
+        {
+            let mut closing = self.inner.closing.lock().unwrap_or_else(|e| e.into_inner());
+            *closing = true;
+        }
         self.inner.on_close.close().await;
         self.inner.api.transport.close();
     }
 
     /// Whether [`SkyWalkingClient::close`] was called.
     pub fn is_closed(&self) -> bool {
-        self.inner.api.transport.is_closed()
+        *self.inner.closing.lock().unwrap_or_else(|e| e.into_inner())
+            || self.inner.on_close.is_closed()
+            || self.inner.api.transport.is_closed()
+    }
+}
+
+/// Installs the handle's composite propagator globally only after close registration succeeds.
+#[derive(Debug)]
+struct SharedPropagator(Arc<TextMapCompositePropagator>);
+
+impl opentelemetry::propagation::TextMapPropagator for SharedPropagator {
+    fn inject_context(
+        &self,
+        cx: &opentelemetry::Context,
+        injector: &mut dyn opentelemetry::propagation::Injector,
+    ) {
+        self.0.inject_context(cx, injector)
+    }
+
+    fn extract_with_context(
+        &self,
+        cx: &opentelemetry::Context,
+        extractor: &dyn opentelemetry::propagation::Extractor,
+    ) -> opentelemetry::Context {
+        self.0.extract_with_context(cx, extractor)
+    }
+
+    fn fields(&self) -> opentelemetry::propagation::text_map_propagator::FieldIter<'_> {
+        self.0.fields()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use crate::config::SkyWalkingConfig;
+    use crate::core::ErrorCode;
+    use crate::setup::{init_tracing_with_config, tracing_config};
+    use crate::SkyWalkingClient;
+
+    #[tokio::test]
+    async fn register_close_runs_cleanup_and_cancels_when_closed() {
+        let client = SkyWalkingClient::new(SkyWalkingConfig::builder().build().unwrap()).unwrap();
+        client.close().await;
+
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(tokio::sync::Notify::new());
+        let cleaned_cb = Arc::clone(&cleaned);
+        let done_cb = Arc::clone(&done);
+        let err = client
+            .register_close("logClient", (), move || {
+                Box::pin(async move {
+                    cleaned_cb.store(true, Ordering::SeqCst);
+                    done_cb.notify_one();
+                })
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(!err.is_retryable());
+        assert!(err.message().contains("logClient"), "{err}");
+        assert!(err.message().contains("client is closed"), "{err}");
+        done.notified().await;
+        assert!(cleaned.load(Ordering::SeqCst));
+
+        // Direct transport close (without client.close) also triggers cleanup and CANCELLED.
+        let client2 = SkyWalkingClient::new(SkyWalkingConfig::builder().build().unwrap()).unwrap();
+        let handle = init_tracing_with_config(
+            tracing_config("race-cleanup").with_set_global(false),
+            client2.config(),
+        )
+        .unwrap();
+        client2.transport().close();
+        let done2 = Arc::new(tokio::sync::Notify::new());
+        let done2_cb = Arc::clone(&done2);
+        let on_open_called = Arc::new(AtomicBool::new(false));
+        let on_open_flag = Arc::clone(&on_open_called);
+        let owned = handle.clone();
+        let err = client2
+            .register_close_with(
+                "initTracing",
+                handle.clone(),
+                move |_| {
+                    on_open_flag.store(true, Ordering::SeqCst);
+                },
+                move || {
+                    Box::pin(async move {
+                        let _ = owned.shutdown().await;
+                        done2_cb.notify_one();
+                    })
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(err.message().contains("initTracing"), "{err}");
+        assert!(!on_open_called.load(Ordering::SeqCst));
+        done2.notified().await;
+        assert!(handle.is_shutdown());
+    }
+
+    #[tokio::test]
+    async fn init_tracing_installs_globals_when_open() {
+        let client = SkyWalkingClient::new(SkyWalkingConfig::builder().build().unwrap()).unwrap();
+        let handle = client
+            .init_tracing(tracing_config("unit-global").with_set_global(true))
+            .unwrap();
+        let mut carrier: HashMap<String, String> = HashMap::new();
+        opentelemetry::global::get_text_map_propagator(|p| {
+            let fields: Vec<_> = p.fields().collect();
+            assert!(fields.contains(&"traceparent"));
+            let cx = p.extract(&carrier);
+            p.inject_context(&cx, &mut carrier);
+        });
+        client.close().await;
+        assert!(handle.is_shutdown());
     }
 }
