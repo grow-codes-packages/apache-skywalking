@@ -1,6 +1,6 @@
 {
   "name": "@grow-codes/apache-skywalking",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Grow Codes SDK for Apache SkyWalking (TypeScript)",
   "keywords": [
     "apache-skywalking",
