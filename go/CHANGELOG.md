@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/grow-codes-packages/apache-skywalking/compare/go/v0.2.0...go/v0.2.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* fail tracing and log-client factories with CANCELLED on closed client (GRO-1479) ([#35](https://github.com/grow-codes-packages/apache-skywalking/issues/35)) ([908db8e](https://github.com/grow-codes-packages/apache-skywalking/commit/908db8e10220fef34a665573f101f74700077539))
+
 ## [0.2.0](https://github.com/grow-codes-packages/apache-skywalking/compare/go/v0.1.2...go/v0.2.0) (2026-11-20)
 
 
